@@ -1,6 +1,7 @@
 # cbshot
 
-The interactive screenshot command for Whale. Run `cbshot` to copy a PNG, or
+An interactive X11 screenshot tool written in [C!](https://github.com/Yeyito777/cbang).
+Run `cbshot` to copy a PNG, or
 `cbshot --stdout > shot.png` for a file. Cancelling exits with status 2,
 writes no image and leaves the clipboard alone.
 
@@ -13,8 +14,17 @@ writes no image and leaves the clipboard alone.
 ## Install
 
 On a local 24-bit X11 display with SHAPE and 32-bit BGRX pixels, install
-cbang, Python 3 with Pillow and xclip. Run `make install` here. Bind
-`~/.local/bin/cbshot` to Super+S in cbwm. A symlink keeps this checkout live.
+[cbang](https://github.com/Yeyito777/cbang), Python 3 with Pillow and xclip.
+
+```sh
+git clone https://github.com/Yeyito777/cbshot.git
+cd cbshot
+make install
+```
+
+Bind `~/.local/bin/cbshot` to a shortcut in your window manager. For example,
+use Super+S in [cbwm](https://github.com/Yeyito777/cbwm). The installed command
+is a symlink, so keep this checkout in place.
 After editing, `cbang build .` precompiles the next start. With a selector
 open, `cbang apply .` can update the running C! code.
 
