@@ -1,0 +1,121 @@
+enum Stage { START, HELLO, MAPPING, KEYBOARD, MOUSE, SELECT, CLICK, REPAINT, IMAGE, STREAM, DONE }
+Stage stage;
+long deadline; long retry;
+int grab_seq; int query_seq;
+
+void init() { }
+void cancel() { stage = DONE; exit_status(2); quit(); }
+
+void grab_keyboard() {
+    try request(31, 0, 4); try u32(root); try u32(0); try u8(1); try u8(1); try u16(0);
+    stage = KEYBOARD; grab_seq = sequence; retry = 0;
+}
+
+void grab_mouse() {
+    try request(26, 0, 6); try u32(root); try u16(4 | 8 | 64); try u8(1); try u8(1);
+    try u32(0); try u32(cursor); try u32(0);
+    stage = MOUSE; grab_seq = sequence;
+}
+
+void reply(int seq, int n) {
+    if (stage == MAPPING) {
+        if (seq == 1) {
+            if (input[8] == 0) { fail NotFound; }
+            shape = input[9];
+        } else if (seq == 2) {
+            if (input[8] != 0) {
+                fixes = input[9]; try request(fixes, 0, 3); try u32(4); try u32(0);
+            }
+        } else if (seq == 3) {
+            for (int i = first_key; i <= last_key; i++) {
+                try keys[i] = int_at(32 + 4 * input[1] * (i - first_key));
+            }
+            try resources();
+            try grab_keyboard();
+        }
+    } else if (stage == KEYBOARD && seq == grab_seq) {
+        // Super+S may still hold the keyboard. Never let Enter leak into
+        // the application below by selecting without the keyboard grab.
+        if (input[1] == 0) { try grab_mouse(); }
+        else { retry = utc_ms() + 5L; }
+    } else if (stage == MOUSE && seq == grab_seq) {
+        if (input[1] != 0) { fail Busy; }
+        stage = SELECT;
+        try request(38, 0, 2); try u32(root); query_seq = sequence;
+    } else if (stage == SELECT && seq == query_seq && !down) {
+        try position(try signed_at(16), try signed_at(18), try int_at(12));
+    } else if (pending_window != 0 && seq == geometry_seq) {
+        try geometry(false);
+    } else if (fixes != 0 && seq == cursor_seq) {
+        try read_cursor(n);
+    }
+}
+
+bool parse() {
+    while (stage != DONE) {
+        if (stage == STREAM) { return try send_pixels(); }
+        if (stage == HELLO) {
+            if (used < 8) { return true; }
+            int total = 8 + 4 * try short_at(6);
+            if (used < total) { return true; }
+            try setup(); try consume(total); stage = MAPPING; continue;
+        }
+        if (used < 32) { return true; }
+        int kind = input[0] & 127;
+        int seq = try short_at(2);
+        int n = 32;
+        if (kind == 1 || kind == 35) {
+            int words = try int_at(4);
+            if (stage == IMAGE && seq == image_seq && kind == 1) {
+                if (words != selected.w * selected.h || input[1] != 24) { fail IoError; }
+                byte header[8];
+                try put_int(header, 0, selected.w); try put_int(header, 4, selected.h);
+                if (try tcp_send(sink, header, 8) != 8) { fail IoError; }
+                remaining = words * 4;
+                try consume(32); stage = STREAM; continue;
+            }
+            if (words < 0 || words > (len(input) - 32) / 4) { fail TooBig; }
+            n += 4 * words;
+            if (used < n) { return true; }
+            if (kind == 1) { try reply(seq, n); }
+        } else if (kind == 0) {
+            if (pending_window != 0 && seq == geometry_seq && input[1] == 9) { try geometry(true); }
+            else { print("cbshot: X error", (int)input[1], "request", (int)input[10]); fail IoError; }
+        } else if (stage == SELECT && kind >= 2 && kind <= 6) {
+            try handle(kind);
+        }
+        try consume(n);
+    }
+    return false;
+}
+
+void run() {
+    if (stage == START) {
+        byte path[128]; try arg_read(0, path);
+        sink = try local_connect(path);
+        try connect_display();
+        stage = HELLO; deadline = utc_ms() + 2200L;
+    }
+    if (stage == KEYBOARD && retry != 0 && utc_ms() >= retry) { try grab_keyboard(); }
+    if (stage == REPAINT && utc_ms() >= ready_at) { try get_image(); }
+    try flush();
+    for (int k = 0; k < 128; k++) {
+        if (!try parse() || queued > 32000) { break; }
+        if (used + len(block) > len(input)) { fail TooBig; }
+        int n = try tcp_recv(server, block);
+        if (n < 0) { fail IoError; }
+        if (n == 0) { break; }
+        used += copy(input, used, block, 0, n);
+    }
+    if (stage == DONE) { return; }
+    if (stage == SELECT && release_due != 0 && utc_ms() >= release_due) { try release(); }
+    if (stage == SELECT && dirty) { try outline(selected); dirty = false; }
+    try flush();
+    if (stage == SELECT) { deadline = utc_ms() + 5000L; }
+    else if (utc_ms() > deadline) { print("cbshot: timed out at stage", (int)stage); fail Busy; }
+    if (stage == SELECT && queued == 0 && used == 0 && release_due == 0) { tick_wait(1000); }
+}
+
+void tick() {
+    run() catch (e) { print("cbshot:", e); exit_status(1); quit(); }
+}

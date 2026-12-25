@@ -1,0 +1,113 @@
+struct Box { int x; int y; int w; int h; }
+Box selected;
+int keys[256];
+int anchor_x; int anchor_y; int last_x; int last_y;
+bool down; bool dragging; bool moving; bool dirty;
+int held; int release_time; long release_due;
+int hover; int pending_window; int geometry_seq;
+
+int limit(int a, int hi) { return a < 0 ? 0 : (a > hi ? hi : a); }
+
+void window_box(int x, int y, int w, int h) {
+    selected.x = try limit(x, sw);
+    selected.y = try limit(y, sh);
+    selected.w = try limit(x + w, sw) - selected.x;
+    selected.h = try limit(y + h, sh) - selected.y;
+    dirty = true;
+}
+
+// At most one geometry request in flight. Ignore replies for a window
+// the pointer has already left, or once a drag has begun.
+void locate() {
+    if (dragging || pending_window != 0) { return; }
+    if (hover == 0 || hover == root) {
+        try window_box(0, 0, sw, sh);
+        if (stage == CLICK) { try finish(); }
+    } else {
+        try request(14, 0, 2); try u32(hover);
+        pending_window = hover; geometry_seq = sequence;
+    }
+}
+
+void geometry(bool gone) {
+    int win = pending_window; pending_window = 0;
+    if (dragging || (stage != SELECT && stage != CLICK)) { return; }
+    if (win != hover) { try locate(); return; }
+    if (gone) {
+        if (stage == CLICK) { try cancel(); return; }
+        hover = 0; try locate(); return;
+    }
+    int border = try short_at(20);
+    try window_box(try signed_at(12), try signed_at(14), try short_at(16) + border * 2, try short_at(18) + border * 2);
+    if (stage == CLICK) { try finish(); }
+}
+
+void position(int x, int y, int child) {
+    if (down) {
+        int dx = x - anchor_x; int dy = y - anchor_y;
+        if (dx * dx + dy * dy >= 4) { dragging = true; }
+        if (dragging && moving) {
+            anchor_x = try limit(anchor_x + x - last_x, sw - 1);
+            anchor_y = try limit(anchor_y + y - last_y, sh - 1);
+        }
+    }
+    last_x = x; last_y = y;
+    if (dragging) {
+        // Include both endpoints, also when dragging up or left.
+        selected.x = x < anchor_x ? x : anchor_x;
+        selected.y = y < anchor_y ? y : anchor_y;
+        selected.w = 1 + (x > anchor_x ? x - anchor_x : anchor_x - x);
+        selected.h = 1 + (y > anchor_y ? y - anchor_y : anchor_y - y);
+        dirty = true;
+    } else if (child != hover || !mapped && !dirty) {
+        hover = child; try locate();
+    }
+}
+
+void release() {
+    if (dragging) { try finish(); }
+    else {
+        stage = CLICK;
+        try locate();
+    }
+}
+
+void handle(int kind) {
+    int detail = input[1];
+    int stamp = try int_at(4);
+    // Traditional X autorepeat sends a release/press pair with the same
+    // timestamp. Holding Return must still act as one continuous drag.
+    if (release_due != 0 && kind == 2 && detail == held && stamp == release_time) {
+        release_due = 0; return;
+    }
+    if (release_due != 0) { return; }
+    int x = try signed_at(20); int y = try signed_at(22);
+    int child = try int_at(16);
+    try position(x, y, child);
+    if (kind == 6) { return; }
+    if (kind == 4 && detail == 3) { try cancel(); return; }
+    if (kind == 2 || kind == 3) {
+        int sym = try keys[detail];
+        if (sym == 32) { moving = kind == 2 && dragging; return; }
+        if (sym >= 0xff51 && sym <= 0xff54) {
+            if (kind == 2 && dragging) {
+                anchor_x = try limit(anchor_x + (sym == 0xff53 ? 1 : 0) - (sym == 0xff51 ? 1 : 0), sw - 1);
+                anchor_y = try limit(anchor_y + (sym == 0xff54 ? 1 : 0) - (sym == 0xff52 ? 1 : 0), sh - 1);
+                try position(x, y, child);
+            }
+            return;
+        }
+        if (sym != 0xff0d && sym != 0xff8d) {
+            if (kind == 2) { try cancel(); }
+            return;
+        }
+    } else if (detail != 1) { return; }
+    int button = kind == 4 || kind == 5 ? -1 : detail;
+    if (!down && (kind == 2 || kind == 4)) {
+        anchor_x = x; anchor_y = y;
+        held = button; down = true;
+    } else if (down && button == held) {
+        if (kind == 5) { try release(); }
+        if (kind == 3) { release_time = stamp; release_due = utc_ms() + 8L; }
+    }
+}

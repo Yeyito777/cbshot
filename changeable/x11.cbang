@@ -1,0 +1,147 @@
+// X11 core protocol, little endian over the local display socket.
+int server; int sink;
+int root; int sw; int sh;
+int base; int step;
+int first_key; int last_key;
+int shape; int fixes;
+byte output[65536]; int queued;
+byte input[1048576]; int used;
+byte block[65536];
+int sequence;
+
+void u8(int n) { try output[queued] = (byte)n; queued++; }
+void u16(int n) { try put_short(output, queued, n); queued += 2; }
+void u32(int n) { try put_int(output, queued, n); queued += 4; }
+int short_at(int i) { return try get_short(input, i); }
+int signed_at(int i) { return (try short_at(i) ^ 32768) - 32768; }
+int int_at(int i) { return try get_int(input, i); }
+
+void bytes(const byte[] src, int offset, int n) {
+    if (copy(output, queued, src, offset, n) != n) { fail TooBig; }
+    queued += n;
+    while ((queued & 3) != 0) { try u8(0); }
+}
+
+void flush() {
+    if (queued == 0) { return; }
+    int n = try tcp_send(server, output, queued);
+    queued -= n;
+    copy(output, 0, output, n, queued);
+    fill(output, 0, queued, n);
+}
+
+void request(int op, int detail, int words) {
+    sequence = (sequence + 1) & 65535;
+    try u8(op); try u8(detail); try u16(words);
+}
+
+bool matches(const byte[] data, int offset, const byte[] name, int n) {
+    for (int i = 0; i < n; i++) {
+        if (try data[offset + i] != try name[i]) { return false; }
+    }
+    return true;
+}
+
+// Match the local display number and MIT-MAGIC-COOKIE-1 in Xauthority.
+// Xauthority stores record lengths in network byte order.
+void authorize(const byte[] number, int digits) {
+    byte path[4096]; byte auth[65536];
+    if (env_read("XAUTHORITY", path) == 0) { copy(path, "~/.Xauthority"); }
+    int n = disk_read(path, 0L, auth) catch 0;
+    int p = 0;
+    while (p + 2 <= n) {
+        int family = try auth[p] * 256 + try auth[p + 1]; p += 2;
+        bool ok = family == 256 || family == 65535;
+        for (int field = 0; field < 4; field++) {
+            if (p + 2 > n) { fail BadName; }
+            int count = try auth[p] * 256 + try auth[p + 1]; p += 2;
+            if (p + count > n) { fail BadName; }
+            if (field == 1 && count != 0 && (count != digits || !try matches(auth, p, number, digits))) { ok = false; }
+            if (field == 2 && (count != 18 || !try matches(auth, p, "MIT-MAGIC-COOKIE-1", 18))) { ok = false; }
+            if (field == 3 && ok && count == 16) {
+                try u16(18); try u16(16); try u16(0);
+                try bytes("MIT-MAGIC-COOKIE-1", 0, 18); try bytes(auth, p, 16);
+                return;
+            }
+            p += count;
+        }
+    }
+    try u16(0); try u16(0); try u16(0);
+}
+
+void connect_display() {
+    byte display[128]; byte path[128]; byte number[12];
+    int n = env_read("DISPLAY", display);
+    if (n < 2 || display[0] != ':') { fail BadName; }
+    int digits = 0;
+    while (digits + 1 < n && try display[digits + 1] >= '0' && try display[digits + 1] <= '9') {
+        try number[digits] = display[digits + 1]; digits++;
+    }
+    if (digits == 0) { fail BadName; }
+    int start = copy(path, "/tmp/.X11-unix/X");
+    copy(path, start, number, 0, digits);
+    server = try local_connect(path);
+    try u8('l'); try u8(0); try u16(11); try u16(0);
+    try authorize(number, digits);
+}
+
+void extension(const byte[] name, int n) {
+    try request(98, 0, 2 + ((n + 3) >> 2)); try u16(n); try u16(0); try bytes(name, 0, n);
+}
+
+void setup() {
+    if (input[0] != 1) { fail NotAllowed; }
+    base = try int_at(12);
+    int mask = try int_at(16); step = mask & -mask;
+    first_key = input[34]; last_key = input[35];
+    int pos = 40 + ((try short_at(24) + 3) & ~3);
+    int screen = pos + 8 * input[29];
+    root = try int_at(screen);
+    sw = try short_at(screen + 20); sh = try short_at(screen + 22);
+    // ZPixmap on Whale and Xephyr is little-endian BGRX, depth 24.
+    bool supported = false;
+    for (int p = pos; p < screen; p += 8) {
+        if (try input[p] == 24 && try input[p + 1] == 32) { supported = true; }
+    }
+    if (!supported || input[30] != 0 || try input[screen + 38] != 24 || sw > 32767 || sh > 32767) {
+        print("cbshot: expected a 24-bit X11 desktop with 32-bit pixels"); fail NotAllowed;
+    }
+    try extension("SHAPE", 5);
+    try extension("XFIXES", 6);
+    try request(101, 0, 2); try u8(first_key); try u8(last_key - first_key + 1); try u16(0);
+}
+
+int layer; int cursor;
+void resources() {
+    int font = base | step;
+    cursor = base | (step * 2);
+    layer = base | (step * 3);
+    try request(45, 0, 5); try u32(font); try u16(6); try u16(0); try bytes("cursor", 0, 6);
+    try request(94, 0, 8); try u32(cursor); try u32(font); try u32(font);
+    try u16(34); try u16(35); // XC_crosshair
+    try u16(0); try u16(0); try u16(0); try u16(65535); try u16(65535); try u16(65535);
+
+    // One override-redirect window. Its input shape is empty, so the
+    // pointer always reports the underlying window, even on the outline.
+    try request(1, 0, 10); try u32(layer); try u32(root); try u32(0);
+    try u16(sw); try u16(sh); try u16(0); try u16(1); try u32(0);
+    try u32(2 | 512); try u32(0x808080); try u32(1);
+    // Reuse the existing picom exclusion for selection overlays.
+    try request(18, 0, 9); try u32(layer); try u32(67); try u32(31);
+    try u32(8); try u32(12); try bytes("cbshot\0slop\0", 0, 12);
+    try request(shape, 1, 4); try u32(2 << 8); try u32(layer); try u32(0);
+}
+
+void rect(int x, int y, int w, int h) {
+    try u16(x); try u16(y); try u16(w); try u16(h);
+}
+
+bool mapped;
+void outline(Box b) {
+    try request(shape, 1, 12); try u32(0); try u32(layer); try u32(0);
+    try rect(b.x - 1, b.y - 1, b.w + 2, 1);
+    try rect(b.x - 1, b.y, 1, b.h);
+    try rect(b.x + b.w, b.y, 1, b.h);
+    try rect(b.x - 1, b.y + b.h, b.w + 2, 1);
+    if (!mapped) { try request(8, 0, 2); try u32(layer); mapped = true; }
+}
