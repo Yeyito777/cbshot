@@ -1,58 +1,22 @@
 // The root image arrives as one X reply. Forward it in pieces so a wide
 // multi-monitor shot never needs a desktop-sized allocation in the selector.
-byte pointer[524288]; Box icon;
-int cursor_seq; int image_seq;
-int remaining; int sent_pixels;
-int sending;
+int image_seq; int remaining;
 long ready_at;
 
 void finish() {
     if (selected.w <= 0 || selected.h <= 0 || (long)selected.w * (long)selected.h > 536870911L) { fail TooBig; }
-    try request(4, 0, 2); try u32(layer);
-    try request(27, 0, 2); try u32(0);
-    try request(32, 0, 2); try u32(0);
-    if (fixes != 0) { try request(fixes, 4, 1); cursor_seq = sequence; }
+    try hide();
     // Let the compositor repaint the area that the preview used to cover.
     ready_at = utc_ms() + 30L;
     stage = REPAINT;
 }
 
-void read_cursor(int n) {
-    icon.w = try short_at(12); icon.h = try short_at(14);
-    icon.x = try signed_at(8) - try short_at(16) - selected.x;
-    icon.y = try signed_at(10) - try short_at(18) - selected.y;
-    if (n - 32 != 4 * icon.w * icon.h || n - 32 > len(pointer)) { icon.h = 0; return; }
-    copy(pointer, 0, input, 32, n - 32);
-}
-
 void get_image() {
+    try request(27, 0, 2); try u32(0);
+    try request(32, 0, 2); try u32(0);
     try request(73, 2, 5); try u32(root);
     try rect(selected.x, selected.y, selected.w, selected.h); try u32(-1);
     image_seq = sequence; stage = IMAGE;
-}
-
-// Apply the normal cursor, after dropping our crosshair. XFixes supplies
-// premultiplied BGRA. Only touch pixels within both the crop and cursor.
-void blend(int count) {
-    if (icon.h == 0) { return; }
-    int end = sent_pixels + count;
-    int y = try sent_pixels / selected.w;
-    if (y < icon.y) { y = icon.y; }
-    while (y < icon.y + icon.h && y * selected.w < end) {
-        int line = y * selected.w;
-        int x = try limit(icon.x, selected.w);
-        if (line + x < sent_pixels) { x = sent_pixels - line; }
-        while (x < icon.x + icon.w && x < selected.w && line + x < end) {
-            int src = ((y - icon.y) * icon.w + x - icon.x) * 4;
-            int dst = (line + x - sent_pixels) * 4;
-            int inverse = 255 - try pointer[src + 3];
-            for (int c = 0; c < 3; c++) {
-                try input[dst + c] = (byte)(pointer[src + c] + (input[dst + c] * inverse + 127) / 255);
-            }
-            x++;
-        }
-        y++;
-    }
 }
 
 void consume(int n) {
@@ -61,15 +25,10 @@ void consume(int n) {
 }
 
 bool send_pixels() {
-    if (sending == 0) {
-        sending = used & ~3;
-        if (sending > remaining) { sending = remaining; }
-        if (sending == 0) { return true; }
-        try blend(sending / 4);
-        sent_pixels += sending / 4;
-    }
-    int n = try tcp_send(sink, input, sending);
-    try consume(n); sending -= n; remaining -= n;
+    int n = used < remaining ? used : remaining;
+    if (n == 0) { return true; }
+    int sent = try tcp_send(sink, input, n);
+    try consume(sent); remaining -= sent;
     if (remaining == 0) { try net_close(sink); stage = DONE; quit(); return false; }
-    return sending == 0;
+    return sent == n;
 }

@@ -1,10 +1,24 @@
-enum Stage { START, HELLO, MAPPING, KEYBOARD, MOUSE, SELECT, CLICK, REPAINT, IMAGE, STREAM, DONE }
+enum Stage { START, HELLO, MAPPING, KEYBOARD, MOUSE, SELECT, CLICK, REPAINT, IMAGE, STREAM, CANCEL, DONE }
 Stage stage;
 long deadline; long retry;
 int grab_seq; int query_seq;
 
 void init() { }
-void cancel() { stage = DONE; exit_status(2); quit(); }
+
+// The grabs outlast the selection until every key and button is up. Otherwise
+// a held Escape, Space or button would go on repeating into the window below.
+bool pressed[256]; int held_count; long let_go;
+void track(int kind, int detail) {
+    bool on = kind == 2 || kind == 4;
+    if (on) { let_go = utc_ms() + 5000L; }
+    if (try pressed[detail] == on) { return; }
+    try pressed[detail] = on;
+    held_count += on ? 1 : -1;
+}
+// A release that never comes may not hold the desktop for ever.
+bool all_up() { return held_count == 0 || utc_ms() >= let_go; }
+
+void cancel() { try hide(); stage = CANCEL; }
 
 void grab_keyboard() {
     try request(31, 0, 4); try u32(root); try u32(0); try u8(1); try u8(1); try u16(0);
@@ -24,30 +38,40 @@ void reply(int seq, int n) {
             shape = input[9];
         } else if (seq == 2) {
             if (input[8] != 0) {
-                fixes = input[9]; try request(fixes, 0, 3); try u32(4); try u32(0);
+                int randr = input[9];
+                try request(randr, 0, 3); try u32(1); try u32(5);
+                try request(randr, 42, 3); try u32(root); try u32(1);
+                monitor_seq = sequence;
             }
         } else if (seq == 3) {
+            if (input[8] == 0) { fail NotFound; }
+            // Ask for repeated presses only, so a release always means key up.
+            int xkb = input[9];
+            try request(xkb, 0, 2); try u16(1); try u16(0);
+            try request(xkb, 21, 7); try u16(0x100); try u16(0); try u32(1); try u32(1);
+            try u32(0); try u32(0); try u32(0);
+        } else if (seq == 4) {
             for (int i = first_key; i <= last_key; i++) {
                 try keys[i] = int_at(32 + 4 * input[1] * (i - first_key));
             }
             try resources();
             try grab_keyboard();
         }
+    } else if (monitor_seq != 0 && seq == monitor_seq) {
+        monitor_seq = 0; try read_monitors(n);
     } else if (stage == KEYBOARD && seq == grab_seq) {
         // Super+S may still hold the keyboard. Never let Enter leak into
         // the application below by selecting without the keyboard grab.
         if (input[1] == 0) { try grab_mouse(); }
         else { retry = utc_ms() + 5L; }
     } else if (stage == MOUSE && seq == grab_seq) {
-        if (input[1] != 0) { fail Busy; }
+        if (input[1] != 0) { print("cbshot: another program is using the pointer"); fail Busy; }
         stage = SELECT;
         try request(38, 0, 2); try u32(root); query_seq = sequence;
     } else if (stage == SELECT && seq == query_seq && !down) {
         try position(try signed_at(16), try signed_at(18), try int_at(12));
     } else if (pending_window != 0 && seq == geometry_seq) {
         try geometry(false);
-    } else if (fixes != 0 && seq == cursor_seq) {
-        try read_cursor(n);
     }
 }
 
@@ -80,9 +104,11 @@ bool parse() {
             if (kind == 1) { try reply(seq, n); }
         } else if (kind == 0) {
             if (pending_window != 0 && seq == geometry_seq && input[1] == 9) { try geometry(true); }
+            else if (monitor_seq != 0 && seq == monitor_seq) { monitor_seq = 0; } // RandR before 1.5
             else { print("cbshot: X error", (int)input[1], "request", (int)input[10]); fail IoError; }
-        } else if (stage == SELECT && kind >= 2 && kind <= 6) {
-            try handle(kind);
+        } else if (kind >= 2 && kind <= 6) {
+            if (kind != 6) { try track(kind, input[1]); }
+            if (stage == SELECT) { try handle(kind); }
         }
         try consume(n);
     }
@@ -97,7 +123,8 @@ void run() {
         stage = HELLO; deadline = utc_ms() + 2200L;
     }
     if (stage == KEYBOARD && retry != 0 && utc_ms() >= retry) { try grab_keyboard(); }
-    if (stage == REPAINT && utc_ms() >= ready_at) { try get_image(); }
+    if (stage == REPAINT && utc_ms() >= ready_at && try all_up()) { try get_image(); }
+    if (stage == CANCEL && try all_up()) { stage = DONE; exit_status(2); quit(); return; }
     try flush();
     for (int k = 0; k < 128; k++) {
         if (!try parse() || queued > 32000) { break; }
@@ -108,12 +135,15 @@ void run() {
         used += copy(input, used, block, 0, n);
     }
     if (stage == DONE) { return; }
-    if (stage == SELECT && release_due != 0 && utc_ms() >= release_due) { try release(); }
     if (stage == SELECT && dirty) { try outline(selected); dirty = false; }
     try flush();
-    if (stage == SELECT) { deadline = utc_ms() + 5000L; }
-    else if (utc_ms() > deadline) { print("cbshot: timed out at stage", (int)stage); fail Busy; }
-    if (stage == SELECT && queued == 0 && used == 0 && release_due == 0) { tick_wait(1000); }
+    if (stage == SELECT || stage == REPAINT || stage == CANCEL) { deadline = utc_ms() + 5000L; }
+    else if (utc_ms() > deadline) {
+        if (stage == KEYBOARD) { print("cbshot: another program is using the keyboard"); }
+        else { print("cbshot: timed out at stage", (int)stage); }
+        fail Busy;
+    }
+    if (stage == SELECT && queued == 0 && used == 0) { tick_wait(1000); }
 }
 
 void tick() {

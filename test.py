@@ -1,95 +1,6 @@
 """Run only under dwm -e NAME exec, in an otherwise idle Xephyr."""
-from io import BytesIO
-from pathlib import Path
-import os
-import subprocess
-import time
-from PIL import Image
-from Xlib import X, XK, display
-from Xlib.ext import xtest
+from testlib import *
 
-if not os.environ.get('DWM_INSTANCE') or os.environ['DISPLAY'].split('.')[0] == ':0':
-    raise SystemExit("test requires a nested dwm instance")
-d = display.Display()
-root = d.screen().root
-size = root.get_geometry()
-cmd = str(Path(__file__).resolve().parent / 'cbshot')
-clip = ['xclip', '-selection', 'clipboard']
-win = root.create_window(130, 100, 480, 350, 2, X.CopyFromParent,
-                         background_pixel=0x1967b1, border_pixel=0xed8741, override_redirect=1)
-win.map()
-win.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
-win.change_attributes(event_mask=X.KeyPressMask | X.KeyReleaseMask)
-d.sync()
-
-def wait_for(predicate, timeout=4):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if predicate():
-            return
-        time.sleep(.005)
-    raise AssertionError("timeout: " + str(predicate))
-
-def motion(x, y):
-    xtest.fake_input(d, X.MotionNotify, x=x, y=y)
-
-def button(down, b=1):
-    xtest.fake_input(d, X.ButtonPress if down else X.ButtonRelease, b)
-
-def key(name, down):
-    xtest.fake_input(d, X.KeyPress if down else X.KeyRelease, d.keysym_to_keycode(XK.string_to_keysym(name)))
-
-def pixel(x, y):
-    return int.from_bytes(root.get_image(x, y, 1, 1, X.ZPixmap, 0xffffff).data, 'little') & 0xffffff
-
-def ready():
-    return any(w.get_wm_class() == ('cbshot', 'slop') and w.get_attributes().map_state == X.IsViewable
-               for w in root.query_tree().children)
-
-def start(clipboard=False, hotkey=False):
-    motion(200, 180)
-    d.sync()
-    if hotkey:
-        key('Super_L', True)
-        key('s', True)
-        key('s', False)
-        key('Super_L', False)
-        d.sync()
-        wait_for(ready)
-        return
-    p = subprocess.Popen([cmd] + ([] if clipboard else ['--stdout']), stdout=subprocess.PIPE)
-    wait_for(lambda: ready() or p.poll() is not None)
-    assert p.poll() is None, p.returncode
-    wait_for(lambda: pixel(129, 100) == 0x808080)
-    return p
-
-def result(p, expect=0):
-    d.sync()
-    data = p.communicate(timeout=6)[0]
-    assert p.returncode == expect, (p.returncode, expect)
-    assert not ready()
-    return data
-
-def check(data, dimensions, color=None):
-    im = Image.open(BytesIO(data))
-    assert im.format == 'PNG'
-    im.load()
-    assert im.size == dimensions, (im.size, dimensions)
-    if color:
-        assert im.getpixel((12, 12)) == color, im.getpixel((12, 12))
-    print('PNG', im.size, len(data), 'bytes')
-    return im
-
-def drag(a, b, via='mouse'):
-    motion(*a)
-    if via == 'mouse': button(True)
-    else: key(via, True)
-    motion(*b)
-    if via == 'mouse': button(False)
-    else: key(via, False)
-    d.sync()
-
-blue = (25, 103, 177)
 p = start()
 drag((210, 155), (381, 300))
 check(result(p), (172, 146), blue)
@@ -101,13 +12,29 @@ for via in ('mouse', 'Return', 'KP_Enter'):
     drag((220, 180), (220, 180), via)
     im = check(result(p), (484, 354), blue)
     assert im.getpixel((0, 0)) == (237, 135, 65)
-    assert len(im.crop((68,60,112,103)).getcolors()) > 1, 'missing cursor'
+    assert len(im.crop((2, 2, 482, 352)).getcolors()) == 1, 'something is drawn over the window'
 p = start()
 drag((213, 183), (350, 312), 'Return')
 check(result(p), (138, 130), blue)
-d.sync()
-while d.pending_events():
-    assert d.next_event().type not in (X.KeyPress, X.KeyRelease), 'key leaked'
+quiet('clicks and drags')
+
+# A slip, a drag that comes back and a slip off the window's edge are clicks.
+p = start()
+drag((220, 180), (224, 183))
+check(result(p), (484, 354), blue)
+p = start()
+motion(220, 180)
+button(True)
+motion(300, 260)
+motion(223, 180)
+button(False)
+check(result(p), (484, 354), blue)
+p = start()
+drag((612, 200), (616, 200))
+check(result(p), (484, 354), blue)
+p = start()
+drag((220, 180), (226, 180))
+check(result(p), (7, 1))
 p = start()
 motion(200, 180)
 button(True)
@@ -122,19 +49,134 @@ check(result(p), (132, 106), blue)
 p = start()
 drag((size.width - 1, size.height - 1), (0, 0))
 check(result(p), (size.width, size.height), None)
+
+def check_hold(p, seconds):
+    # Span the autorepeat delay and fail as soon as the grab ends early.
+    until = time.monotonic() + seconds
+    def still_running():
+        assert p.poll() is None, 'selector quit before release'
+        return time.monotonic() >= until
+    wait_for(still_running)
+
+# Holding Return is one drag, however often it repeats.
+p = start()
+motion(220, 180)
+key('Return', True)
+d.sync()
+check_hold(p, 1)
+motion(300, 260)
+key('Return', False)
+check(result(p), (81, 81), blue)
+
+# The grabs last until what is held comes up.
+def held(what, press, let_go, expect):
+    p = start()
+    press()
+    d.sync()
+    try:
+        wait_for(lambda: not ready())
+        check_hold(p, 1.2)
+    finally:
+        let_go()
+        d.sync()
+    data = result(p, expect)
+    quiet(what)
+    return data
+held('held Escape', lambda: key('Escape', True), lambda: key('Escape', False), 2)
+held('held right button', lambda: button(True, 3), lambda: button(False, 3), 2)
+held('another held key', lambda: key('x', True), lambda: key('x', False), 2)
+def with_space():
+    motion(220, 180)
+    button(True)
+    motion(300, 260)
+    key('space', True)
+    button(False)
+check(held('Space held past the drag', with_space, lambda: key('space', False), 0), (81, 81), blue)
+def escape_in_drag():
+    button(True)
+    motion(300, 260)
+    key('Escape', True)
+    key('Escape', False)
+held('button held past Escape', escape_in_drag, lambda: button(False), 2)
+p = start()             # a release that never comes: Shift does not repeat
+key('Shift_L', True)
+d.sync()
+t = time.monotonic()
+assert p.wait(8) == 2 and 4 < time.monotonic() - t < 7
+key('Shift_L', False)
+d.sync()
+print('a lost release lets go after', round(time.monotonic() - t, 1), 's')
+
+# The bare desktop: the monitor under the pointer, else everything.
+def desktop(at, dimensions):
+    p = start()
+    drag(at, at)
+    check(result(p), dimensions)
+output = subprocess.check_output(['xrandr'], text=True, stderr=subprocess.DEVNULL).split(' connected')[0].split()[-1]
+def monitors(*geometries):
+    for i in range(2):
+        subprocess.run(['xrandr', '--delmonitor', f'cbshot{i}'], stderr=subprocess.DEVNULL)
+    for i, (g, out) in enumerate(zip(geometries, (output, 'none'))):
+        subprocess.run(['xrandr', '--setmonitor', f'cbshot{i}', g, out], check=True, stderr=subprocess.DEVNULL)
+    listed = subprocess.check_output(['xrandr', '--listmonitors'], text=True, stderr=subprocess.DEVNULL)
+    assert listed.startswith(f'Monitors: {len(geometries) or 1}\n'), listed
+desktop((900, 600), (size.width, size.height))
+try:
+    monitors('700/200x640/200+0+0', '500/200x640/200+700+0')
+    desktop((60, 600), (700, 640))
+    desktop((900, 600), (500, 640))
+    desktop((699, 600), (700, 640))
+    desktop((700, 600), (500, 640))
+    desktop((900, 700), (size.width, size.height))  # on neither
+finally:
+    monitors()
+
 # Clipboard and cancellation: deliberately seed text before either cancel path.
 subprocess.run(clip, input=b'previous clipboard', check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for cancel in ('Escape', 'right'):
+for cancel in ('Escape', 'right', 'Shift_L'):
     p = start(True)
     if cancel == 'right':
         button(True, 3)
         button(False, 3)
     else:
-        key('Escape', True)
-        key('Escape', False)
+        key(cancel, True)
+        key(cancel, False)
     assert result(p, 2) == b''
     assert subprocess.check_output(clip + ['-o']) == b'previous clipboard'
-print('both cancellations preserved clipboard')
+assert notified() == ''
+print('every cancellation preserved the clipboard')
+
+# Failures leave the clipboard alone and say so in one notification.
+def failing(words, **env):
+    r = subprocess.run([cmd], env=os.environ | env, capture_output=True, text=True, timeout=10)
+    note = notified()
+    assert r.returncode == 1 and words in r.stderr, (r.returncode, r.stderr)
+    assert note.startswith('1|cbshot: ') and words in note and note.count('\n') == 1, note
+    assert subprocess.check_output(clip + ['-o']) == b'previous clipboard'
+    print('notified:', note.strip())
+win.grab_pointer(False, X.ButtonPressMask, X.GrabModeAsync, X.GrabModeAsync, 0, 0, X.CurrentTime)
+d.sync()
+failing('another program is using the pointer')
+d.ungrab_pointer(X.CurrentTime)
+win.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+d.sync()
+failing('another program is using the keyboard')
+d.ungrab_keyboard(X.CurrentTime)
+d.sync()
+failing('NotFound', DISPLAY=':987')
+r = subprocess.run([cmd, '--stdout'], env=os.environ | {'DISPLAY': ':987'}, capture_output=True)
+assert r.returncode == 1 and not r.stdout and notified() == '', 'stdout mode only uses stderr'
+
+# Ending the launcher ends the selector and its grabs.
+p = start()
+p.terminate()
+assert p.wait(4) == 143
+wait_for(lambda: not ready())
+assert win.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime) == X.GrabSuccess
+d.ungrab_keyboard(X.CurrentTime)
+d.sync()
+print('SIGTERM leaves no selector')
+
 p = start(True)
 drag((200, 180), (409, 297))
 result(p)

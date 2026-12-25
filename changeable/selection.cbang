@@ -3,17 +3,31 @@ Box selected;
 int keys[256];
 int anchor_x; int anchor_y; int last_x; int last_y;
 bool down; bool dragging; bool moving; bool dirty;
-int held; int release_time; long release_due;
+int held;
 int hover; int pending_window; int geometry_seq;
 
 int limit(int a, int hi) { return a < 0 ? 0 : (a > hi ? hi : a); }
 
 void window_box(int x, int y, int w, int h) {
-    selected.x = try limit(x, sw);
-    selected.y = try limit(y, sh);
-    selected.w = try limit(x + w, sw) - selected.x;
-    selected.h = try limit(y + h, sh) - selected.y;
-    dirty = true;
+    Box b;
+    b.x = try limit(x, sw);
+    b.y = try limit(y, sh);
+    b.w = try limit(x + w, sw) - b.x;
+    b.h = try limit(y + h, sh) - b.y;
+    if (b.x == selected.x && b.y == selected.y && b.w == selected.w && b.h == selected.h) { return; }
+    selected = b; dirty = true;
+}
+
+// The bare desktop means the monitor under the pointer, or everything
+// where no monitor is known.
+void desktop_box(int x, int y) {
+    for (int i = 0; i < monitor_count; i++) {
+        Box m = try monitors[i];
+        if (x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h) {
+            try window_box(m.x, m.y, m.w, m.h); return;
+        }
+    }
+    try window_box(0, 0, sw, sh);
 }
 
 // At most one geometry request in flight. Ignore replies for a window
@@ -21,7 +35,7 @@ void window_box(int x, int y, int w, int h) {
 void locate() {
     if (dragging || pending_window != 0) { return; }
     if (hover == 0 || hover == root) {
-        try window_box(0, 0, sw, sh);
+        try desktop_box(down ? anchor_x : last_x, down ? anchor_y : last_y);
         if (stage == CLICK) { try finish(); }
     } else {
         try request(14, 0, 2); try u32(hover);
@@ -42,16 +56,19 @@ void geometry(bool gone) {
     if (stage == CLICK) { try finish(); }
 }
 
+// While both ends are this close together, a press is a click on the window
+// that was under it, not a drag. The outline always shows which one it is.
+const int SLOP = 6;
+
 void position(int x, int y, int child) {
-    if (down) {
-        int dx = x - anchor_x; int dy = y - anchor_y;
-        if (dx * dx + dy * dy >= 4) { dragging = true; }
-        if (dragging && moving) {
-            anchor_x = try limit(anchor_x + x - last_x, sw - 1);
-            anchor_y = try limit(anchor_y + y - last_y, sh - 1);
-        }
+    if (dragging && moving) {
+        anchor_x = try limit(anchor_x + x - last_x, sw - 1);
+        anchor_y = try limit(anchor_y + y - last_y, sh - 1);
     }
     last_x = x; last_y = y;
+    int dx = x - anchor_x; int dy = y - anchor_y;
+    bool was = dragging;
+    dragging = down && dx * dx + dy * dy >= SLOP * SLOP;
     if (dragging) {
         // Include both endpoints, also when dragging up or left.
         selected.x = x < anchor_x ? x : anchor_x;
@@ -59,8 +76,9 @@ void position(int x, int y, int child) {
         selected.w = 1 + (x > anchor_x ? x - anchor_x : anchor_x - x);
         selected.h = 1 + (y > anchor_y ? y - anchor_y : anchor_y - y);
         dirty = true;
-    } else if (child != hover || !mapped && !dirty) {
-        hover = child; try locate();
+    } else if (was || hover == 0 || !down && child != hover) {
+        if (!down) { hover = child; }
+        try locate();
     }
 }
 
@@ -74,13 +92,6 @@ void release() {
 
 void handle(int kind) {
     int detail = input[1];
-    int stamp = try int_at(4);
-    // Traditional X autorepeat sends a release/press pair with the same
-    // timestamp. Holding Return must still act as one continuous drag.
-    if (release_due != 0 && kind == 2 && detail == held && stamp == release_time) {
-        release_due = 0; return;
-    }
-    if (release_due != 0) { return; }
     int x = try signed_at(20); int y = try signed_at(22);
     int child = try int_at(16);
     try position(x, y, child);
@@ -106,8 +117,5 @@ void handle(int kind) {
     if (!down && (kind == 2 || kind == 4)) {
         anchor_x = x; anchor_y = y;
         held = button; down = true;
-    } else if (down && button == held) {
-        if (kind == 5) { try release(); }
-        if (kind == 3) { release_time = stamp; release_due = utc_ms() + 8L; }
-    }
+    } else if (down && button == held && (kind == 3 || kind == 5)) { try release(); }
 }

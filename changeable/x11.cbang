@@ -3,7 +3,7 @@ int server; int sink;
 int root; int sw; int sh;
 int base; int step;
 int first_key; int last_key;
-int shape; int fixes;
+int shape;
 byte output[65536]; int queued;
 byte input[1048576]; int used;
 byte block[65536];
@@ -107,7 +107,8 @@ void setup() {
         print("cbshot: expected a 24-bit X11 desktop with 32-bit pixels"); fail NotAllowed;
     }
     try extension("SHAPE", 5);
-    try extension("XFIXES", 6);
+    try extension("RANDR", 5);
+    try extension("XKEYBOARD", 9);
     try request(101, 0, 2); try u8(first_key); try u8(last_key - first_key + 1); try u16(0);
 }
 
@@ -136,7 +137,21 @@ void rect(int x, int y, int w, int h) {
     try u16(x); try u16(y); try u16(w); try u16(h);
 }
 
+// RandR monitors, including virtual ones. None are known without RandR 1.5.
+Box monitors[16]; int monitor_count; int monitor_seq;
+void read_monitors(int n) {
+    int at = 32;
+    for (int left = try int_at(12); left > 0 && at + 24 <= n && monitor_count < len(monitors); left--) {
+        Box m;
+        m.x = try signed_at(at + 8); m.y = try signed_at(at + 10);
+        m.w = try short_at(at + 12); m.h = try short_at(at + 14);
+        try monitors[monitor_count] = m; monitor_count++;
+        at += 24 + 4 * try short_at(at + 6);
+    }
+}
+
 bool mapped;
+void hide() { try request(10, 0, 2); try u32(layer); mapped = false; }
 void outline(Box b) {
     try request(shape, 1, 12); try u32(0); try u32(layer); try u32(0);
     try rect(b.x - 1, b.y - 1, b.w + 2, 1);
