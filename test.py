@@ -1,5 +1,41 @@
 """Run only under dwm -e NAME exec, in an otherwise idle Xephyr."""
 from testlib import *
+from Xlib.ext import xinput as xi
+
+# SDL terminals subscribe to individual devices as well as the master
+# pointer. A core grab alone leaves the device's copy of each click live.
+d.xinput_query_version()
+win.xinput_select_events([(xi.AllDevices, xi.ButtonPressMask | xi.ButtonReleaseMask)])
+d.sync()
+
+def device_buttons():
+    d.sync()
+    seen = []
+    while d.pending_events():
+        ev = d.next_event()
+        if ev.type == 35 and ev.extension == d.display.get_extension_major(xi.extname):
+            seen.append(ev.evtype)
+    return seen
+
+for via in ('click', 'drag', 'cancel'):
+    p = start()
+    if via == 'cancel':
+        button(True, 3)
+        button(False, 3)
+        result(p, 2)
+    else:
+        drag((210, 155), (381, 300) if via == 'drag' else (210, 155))
+        check(result(p), (172, 146) if via == 'drag' else (484, 354), blue)
+    leaked = device_buttons()
+    assert not leaked, (via, 'XInput buttons leaked', leaked)
+    assert d.get_input_focus().focus == win
+    button(True)
+    button(False)
+    seen = device_buttons()
+    assert xi.ButtonPress in seen and xi.ButtonRelease in seen, (via, 'still grabbed', seen)
+win.xinput_select_events([(xi.AllDevices, 0)])
+d.sync()
+print('XInput clicks stayed in the selector and resumed afterwards')
 
 p = start()
 drag((210, 155), (381, 300))

@@ -109,6 +109,7 @@ void setup() {
     try extension("SHAPE", 5);
     try extension("RANDR", 5);
     try extension("XKEYBOARD", 9);
+    try extension("XInputExtension", 15);
     try request(101, 0, 2); try u8(first_key); try u8(last_key - first_key + 1); try u16(0);
 }
 

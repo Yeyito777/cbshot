@@ -49,7 +49,10 @@ To try a change first, run `./cbshot` here. With that selector open,
 
 The C! program in `changeable/` speaks X11 directly over its local socket.
 It uses the display's Xauthority entry for login, gets the keyboard mapping
-from X and grabs both input devices before showing the crosshair. The outline
+from X and grabs the keyboard and pointer before showing the crosshair.
+On XInput 2 desktops, cbshot also grabs the enabled mice attached to that
+pointer. This keeps apps such as SDL terminals from receiving a second copy
+of the selection click through per-device events. The outline
 is a shaped window with an empty input region. Its class keeps the existing
 picom exclusions for slop. No maim or slop process runs.
 

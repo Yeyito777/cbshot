@@ -12,6 +12,7 @@ void finish() {
 }
 
 void get_image() {
+    try ungrab_devices();
     try request(27, 0, 2); try u32(0);
     try request(32, 0, 2); try u32(0);
     try request(73, 2, 5); try u32(root);

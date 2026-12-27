@@ -1,0 +1,46 @@
+// GrabPointer only takes the master pointer. Clients selecting XI2 events
+// on all devices (including SDL terminals) still get the source click.
+// Grab each attached mouse first, before displaying the crosshair.
+int xi; int pointer_seq; int devices_seq; int master_pointer;
+int devices[256]; int device_count;
+
+void query_devices() {
+    // GrabKeyboard has established our client pointer. Leave other seats alone.
+    try request(xi, 45, 2); try u32(0); pointer_seq = sequence; // XIGetClientPointer
+    try request(xi, 48, 2); try u32(0); devices_seq = sequence; // XIQueryDevice, all
+    stage = DEVICES;
+}
+
+void grab_devices(int n) {
+    int at = 32;
+    for (int left = try short_at(8); left > 0; left--) {
+        if (at + 12 > n) { fail IoError; }
+        int id = try short_at(at);
+        int use = try short_at(at + 2);
+        int attached = try short_at(at + 4);
+        int classes = try short_at(at + 6);
+        int name_len = try short_at(at + 8);
+        if (use == 3 && attached == master_pointer && try input[at + 10] != 0) {
+            // XI1 GrabDevice leaves the device attached, so the master still
+            // drives the drag. An XI2 grab on the source would detach it.
+            // An empty event list consumes the duplicate without forwarding it.
+            if (id > 255) { fail TooBig; }
+            try devices[device_count] = id; device_count++;
+            try request(xi, 13, 5); try u32(root); try u32(0); try u16(0);
+            try u8(1); try u8(1); try u8(0); try u8(id); try u16(0);
+            grab_seq = sequence;
+        }
+        at += 12 + ((name_len + 3) & ~3);
+        for (int i = 0; i < classes; i++) {
+            if (at + 4 > n) { fail IoError; }
+            at += 4 * try short_at(at + 2);
+        }
+    }
+    if (device_count == 0) { try grab_mouse(); }
+}
+
+void ungrab_devices() {
+    for (int i = 0; i < device_count; i++) {
+        try request(xi, 14, 3); try u32(0); try u32(try devices[i]);
+    }
+}

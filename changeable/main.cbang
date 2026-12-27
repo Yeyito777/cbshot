@@ -1,4 +1,4 @@
-enum Stage { START, HELLO, MAPPING, KEYBOARD, MOUSE, SELECT, CLICK, REPAINT, IMAGE, STREAM, CANCEL, DONE }
+enum Stage { START, HELLO, MAPPING, KEYBOARD, MOUSE, SELECT, CLICK, REPAINT, IMAGE, STREAM, CANCEL, DONE, DEVICES }
 Stage stage;
 long deadline; long retry;
 int grab_seq; int query_seq;
@@ -51,6 +51,11 @@ void reply(int seq, int n) {
             try request(xkb, 21, 7); try u16(0x100); try u16(0); try u32(1); try u32(1);
             try u32(0); try u32(0); try u32(0);
         } else if (seq == 4) {
+            if (input[8] != 0) {
+                xi = input[9];
+                try request(xi, 47, 2); try u16(2); try u16(0); // XIQueryVersion
+            }
+        } else if (seq == 5) {
             for (int i = first_key; i <= last_key; i++) {
                 try keys[i] = int_at(32 + 4 * input[1] * (i - first_key));
             }
@@ -62,8 +67,18 @@ void reply(int seq, int n) {
     } else if (stage == KEYBOARD && seq == grab_seq) {
         // Super+S may still hold the keyboard. Never let Enter leak into
         // the application below by selecting without the keyboard grab.
-        if (input[1] == 0) { try grab_mouse(); }
-        else { retry = utc_ms() + 5L; }
+        if (input[1] != 0) { retry = utc_ms() + 5L; }
+        else if (xi == 0) { try grab_mouse(); }
+        else { try query_devices(); }
+    } else if (stage == DEVICES) {
+        if (seq == pointer_seq) {
+            if (input[8] == 0) { fail NotFound; }
+            master_pointer = try short_at(10);
+        } else if (seq == devices_seq) { try grab_devices(n); }
+        else {
+            if (input[8] != 0) { print("cbshot: another program is using a pointer device"); fail Busy; }
+            if (seq == grab_seq) { try grab_mouse(); }
+        }
     } else if (stage == MOUSE && seq == grab_seq) {
         if (input[1] != 0) { print("cbshot: another program is using the pointer"); fail Busy; }
         stage = SELECT;
